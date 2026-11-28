@@ -4,3 +4,6 @@
 *.venv
 # Ignorer le dossier data et tout son contenu
 data/
+# Python
+__pycache__/
+*.pyc
