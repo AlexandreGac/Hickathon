@@ -2,32 +2,47 @@
 Hi!ckathon #7 - Valence et arousal par ponderation STATISTIQUE des outils
 ==========================================================================
 
-Aucune etiquette (ni humaine, ni LLM) n'est utilisee pour choisir les poids.
-Les poids viennent uniquement de la structure statistique des features sur un
-echantillon NON etiquete du train.
+PRINCIPE
+--------
+On ne dispose d'aucune vraie note d'emotion. On ne veut pas non plus apprendre
+des notes produites par un LLM. On construit donc un score a partir des
+colonnes du jeu de features ("outils"), et on decide du poids de chaque outil
+uniquement grace a la STATISTIQUE des donnees, sans aucune etiquette.
 
-Etapes
-------
-1. Outils candidats (symbolic/tools.py) : regroupes par famille, avec un sens
-   attendu (+/-) tire de la definition du dictionnaire des features.
-2. Normalisation : chaque outil est transforme en score normal par ses rangs
-   (robuste aux valeurs extremes et aux distributions tres asymetriques).
-3. Retrait de la longueur : chaque outil est "residualise" sur la longueur du
-   discours. Sinon, les outils rares (fractions souvent nulles) mesurent
-   surtout "le discours est long" au lieu de l'emotion.
-4. Ponderation par consensus (deux niveaux) :
-   - dans chaque famille, un outil pese d'autant plus qu'il est correle au
-     consensus des AUTRES outils de la famille (correlation item-reste),
-     avec un poids de type score factoriel r / (1 - r^2) ;
-   - un outil dont la correlation contredit le sens attendu recoit 0 ;
-   - meme regle entre familles (chaque famille contre le consensus des autres).
-5. Fiabilite : les discours avec peu de mots reconnus par le lexique sont
-   rapproches du centre, avec k estime par Bayes empirique
-   (variance intra-discours / variance inter-discours du lexique NRC).
-6. Calibration : le score est remis sur l'echelle du lexique NRC (moyenne et
-   ecart-type du score NRC par source). Option manuelle possible.
+La regle centrale est le CONSENSUS : si plusieurs outils censes mesurer la
+meme chose (ex. le ton positif) varient ensemble d'un discours a l'autre, ils
+mesurent probablement bien cette chose. Un outil qui va dans le meme sens que
+les autres recoit un gros poids ; un outil qui ne suit pas recoit un petit
+poids ; un outil qui va a contre-sens est ecarte.
+C'est la logique classique des questionnaires en psychologie : on ne connait
+pas le "vrai" niveau d'anxiete d'une personne, mais on fait confiance aux
+questions qui sont coherentes entre elles (analyse factorielle, alpha de
+Cronbach).
 
-Utilisation
+CE QUI EST UTILISE
+------------------
+- Les colonnes listees dans symbolic/tools.py (regle logique et poids de
+  chaque colonne expliques dans ce fichier).
+- 130 484 discours du train tires au hasard (15 %), SANS leur note.
+- Le sens attendu (+/-) de chaque colonne, deduit de sa definition dans
+  Features_dictionary_EN_FR.xlsx.
+
+CE QUI N'EST PAS UTILISE
+------------------------
+- Aucune etiquette du train.
+- Les 300 notes du LLM : seulement affichees a la fin en "diagnostic"
+  (option --verif), jamais pour choisir quoi que ce soit.
+
+LES 6 ETAPES (chacune expliquee plus bas dans le code)
+------------------------------------------------------
+1. Choix des outils et de leur sens (tools.py)
+2. Mise a la meme echelle par les rangs                  -> gaussianize()
+3. Retrait de l'effet de la longueur du discours         -> prepare()
+4. Ponderation par consensus, a deux niveaux             -> consensus_weights()
+5. Prudence sur les discours avec peu de mots reconnus  -> eb_shrink_k(), shrink()
+6. Mise a l'echelle finale (calibration)                 -> calibrate()
+
+UTILISATION
 -----------
   # 1) Apprendre les poids (une fois) sur l'echantillon non etiquete
   python symbolic/emotion_statistical.py fit --ref ref_train_sample.parquet --params symbolic/params.json
@@ -52,14 +67,25 @@ from scipy.stats import norm
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from tools import AROUSAL_TOOLS, VALENCE_TOOLS  # noqa: E402
 
+# Pour chaque dimension : la liste d'outils, et "l'ancre" = la colonne du
+# lexique NRC (notes humaines de ~20 000 mots) qui sert d'echelle de reference
+# a l'etape 6 et a l'estimation de k a l'etape 5.
 AXES = {
     "valence": {"tools": VALENCE_TOOLS, "anchor": "nrc_V_mean", "std": "nrc_V_std"},
     "arousal": {"tools": AROUSAL_TOOLS, "anchor": "nrc_A_mean", "std": "nrc_A_std"},
 }
+
+# Noms de colonnes exiges par le fichier de soumission (cf. y_test_zero.csv).
 OUT_COLS = {"valence": "valence_chunks_weighted_mean",
             "arousal": "arousal_chunks_weighted_mean"}
+
+# Precision de la table des rangs (etape 2) : 2001 points = rang au 0.05 % pres.
 N_QUANTILES = 2001
-MIN_ZERO_FREE = 0.02   # outil ignore s'il est non nul dans moins de 2 % des discours
+
+# Un outil non nul dans moins de 2 % des discours est IGNORE : il vaut 0 pour
+# presque tout le monde, donc il ne permet pas de distinguer les discours et
+# ses rares valeurs non nulles rendraient le score instable.
+MIN_ZERO_FREE = 0.02
 
 
 # ---------------------------------------------------------------------------
@@ -67,12 +93,23 @@ MIN_ZERO_FREE = 0.02   # outil ignore s'il est non nul dans moins de 2 % des dis
 # ---------------------------------------------------------------------------
 
 def n_hits(df):
+    """Nombre de mots du discours reconnus par le lexique NRC (la colonne est
+    stockee en log(1 + n), on revient au nombre)."""
     return np.expm1(pd.to_numeric(df["nrc_hit_count_log"], errors="coerce").fillna(0))
 
 
+# --- ETAPE 2 : meme echelle pour tous les outils ----------------------------
+# POURQUOI : les outils ont des unites tres differentes (une moyenne entre 0 et
+# 1, une densite "pour 100 mots", une fraction souvent nulle...). Pour pouvoir
+# les additionner, il faut les mettre sur la meme echelle.
+# POURQUOI LES RANGS plutot que (x - moyenne) / ecart-type : beaucoup d'outils
+# sont tres asymetriques (90 % de zeros puis quelques grandes valeurs). Avec
+# les rangs, une valeur extreme ne peut pas ecraser tout le score : seule
+# compte la position du discours par rapport aux autres.
 def gaussianize(x, quantiles):
-    """Score normal a partir du rang de x dans la distribution de reference
-    (rang moyen en cas d'egalite, utile pour les outils souvent nuls)."""
+    """Rang de x dans la distribution de reference (train) -> score d'une loi
+    normale (0 = discours median, +1 = mieux que 84 % des discours...).
+    En cas d'egalite (ex. tous les discours a 0), on donne le rang moyen."""
     q = np.asarray(quantiles)
     lo = np.searchsorted(q, x, side="left")
     hi = np.searchsorted(q, x, side="right")
@@ -81,13 +118,23 @@ def gaussianize(x, quantiles):
     return norm.ppf(p)
 
 
+# --- ETAPE 3 : retirer l'effet de la longueur -------------------------------
+# POURQUOI : un discours long a mecaniquement plus de chances de contenir au
+# moins un mot "extreme" ou un "!". Sans correction, beaucoup d'outils
+# mesuraient surtout "le discours est long" (correlation jusqu'a 0.57 avec la
+# longueur) et le consensus de l'etape 4 aurait trouve... la longueur, pas
+# l'emotion. On retire donc de chaque outil la part expliquee par la longueur
+# (regression sur log(nb de mots) et son carre, apprise sur le train).
 def length_design(df):
     L = pd.to_numeric(df["log_n_words"], errors="coerce").fillna(0).to_numpy()
     return np.column_stack([np.ones_like(L), L, L ** 2])
 
 
 def prepare(df, spec):
-    """Outils signes -> normalises -> sans effet de longueur."""
+    """Pour chaque outil : valeur -> rang normal (etape 2) -> x sens attendu
+    (+1/-1, tools.py) -> moins la part due a la longueur (etape 3).
+    Apres ca, pour tous les outils, "plus grand" = "plus positif" (valence)
+    ou "plus active" (arousal)."""
     X = length_design(df)
     out = {}
     for col, p in spec.items():
@@ -97,19 +144,31 @@ def prepare(df, spec):
     return pd.DataFrame(out, index=df.index)
 
 
+# --- ETAPE 4 : ponderation par consensus ------------------------------------
+# REGLE : pour chaque outil, on calcule r = sa correlation avec la somme
+# ponderee des AUTRES outils (correlation "item-reste").
+#   - r grand  -> l'outil dit la meme chose que les autres -> gros poids
+#   - r faible -> l'outil est surtout du bruit             -> petit poids
+#   - r <= 0   -> l'outil contredit les autres             -> poids 0 (ECARTE)
+# FORMULE DU POIDS : r / (1 - r^2). C'est le poids d'un "score factoriel" :
+# r^2 est la part fiable de l'outil, (1 - r^2) sa part de bruit. On donne donc
+# plus de poids aux outils qui ont beaucoup de signal et peu de bruit.
+# Comme les poids changent le consensus, on recommence jusqu'a stabilite.
+# DEUX NIVEAUX : on applique la regle (a) entre les outils d'une meme famille,
+# puis (b) entre les scores des familles. Ainsi, 6 colonnes qui repetent la
+# meme idee ne pesent pas 6 fois plus qu'une idee differente.
 def consensus_weights(Z, n_iter=50):
-    """Poids par consensus : chaque colonne contre la moyenne ponderee des
-    autres. Poids = r / (1 - r^2) si r > 0, sinon 0. Retourne poids et r."""
+    """Retourne (poids, r) pour chaque colonne de Z."""
     cols = list(Z.columns)
     if len(cols) == 1:
         return {cols[0]: 1.0}, {cols[0]: 1.0}
     V = (Z - Z.mean()) / Z.std()
-    w = pd.Series(1.0, index=cols)
+    w = pd.Series(1.0, index=cols)            # depart : tous les outils a egalite
     r = pd.Series(0.0, index=cols)
     for _ in range(n_iter):
         total = V.values @ w.values
         for i, c in enumerate(cols):
-            rest = total - w[c] * V[c].values
+            rest = total - w[c] * V[c].values  # consensus SANS l'outil lui-meme
             r[c] = np.corrcoef(V[c].values, rest)[0, 1] if np.std(rest) > 0 else 0.0
         new_w = r.clip(lower=0) / (1 - r.clip(lower=0, upper=0.95) ** 2)
         if new_w.sum() == 0:
@@ -123,6 +182,7 @@ def consensus_weights(Z, n_iter=50):
 
 
 def combine(Z, weights):
+    """Moyenne ponderee des colonnes (les poids nuls sont exclus)."""
     cols = [c for c, w in weights.items() if w > 0]
     if not cols:
         return pd.Series(0.0, index=Z.index)
@@ -130,12 +190,21 @@ def combine(Z, weights):
     return pd.Series(Z[cols].values @ w / w.sum(), index=Z.index)
 
 
+# --- ETAPE 5 : prudence sur les discours courts (Bayes empirique) -----------
+# POURQUOI : un discours de 3 mots reconnus a un score lexical tres incertain
+# (un seul mot change tout). On le rapproche donc du discours moyen :
+#     score_final = score x n / (n + k),   n = nb de mots reconnus.
+# COMMENT CHOISIR k SANS ETIQUETTE : la theorie bayesienne donne
+#     k = (variabilite des mots DANS un discours) / (vraie variabilite ENTRE discours)
+# On mesure les deux sur le train grace a nrc_V_std / nrc_V_mean :
+#   valence : k = 13.3  -> un discours de 13 mots reconnus garde 50 % de son score
+#   arousal : k = 20.1
 def eb_shrink_k(ref, anchor, std_col):
     """k = variance intra-discours des mots / variance vraie entre discours."""
     n = n_hits(ref)
     ok = n >= 2
-    sig2 = (ref[std_col] ** 2)[ok].mean()
-    tau2 = ref[anchor][ok].var() - (ref[std_col] ** 2 / n)[ok].mean()
+    sig2 = (ref[std_col] ** 2)[ok].mean()                          # intra
+    tau2 = ref[anchor][ok].var() - (ref[std_col] ** 2 / n)[ok].mean()  # entre
     return float(sig2 / tau2) if tau2 > 0 else 20.0
 
 
@@ -145,10 +214,12 @@ def shrink(score, df, k):
 
 
 # ---------------------------------------------------------------------------
-# Apprentissage (sans etiquette)
+# Apprentissage des poids (sans etiquette)
 # ---------------------------------------------------------------------------
 
 def fit(ref):
+    """Apprend tout ce qui est stocke dans params.json, a partir de features
+    NON etiquetees : rangs, correction de longueur, poids, k, calibration."""
     params = {}
     X = length_design(ref)
     for axis, cfg in AXES.items():
@@ -158,18 +229,20 @@ def fit(ref):
             spec = {}
             for col, sign in items.items():
                 x = pd.to_numeric(ref[col], errors="coerce")
+                # Regle "IGNORE" : outil quasi toujours nul (voir MIN_ZERO_FREE)
                 if (x.fillna(0) != 0).mean() < MIN_ZERO_FREE:
                     print(f"  [{axis}] {col} ignore (quasi toujours nul)")
                     continue
                 med = float(x.median())
                 x = x.fillna(med).to_numpy()
-                qs = np.quantile(x, np.linspace(0, 1, N_QUANTILES))
+                qs = np.quantile(x, np.linspace(0, 1, N_QUANTILES))   # table des rangs (etape 2)
                 z = sign * gaussianize(x, qs)
-                beta, *_ = np.linalg.lstsq(X, z, rcond=None)
+                beta, *_ = np.linalg.lstsq(X, z, rcond=None)         # effet longueur (etape 3)
                 spec[col] = {"sign": sign, "median": med, "quantiles": qs.tolist(),
                              "beta": beta.tolist()}
             if not spec:
                 continue
+            # Etape 4a : poids des outils DANS la famille
             Z = prepare(ref, spec)
             w, r = consensus_weights(Z)
             for col in spec:
@@ -178,14 +251,17 @@ def fit(ref):
             s = combine(Z, w)
             ax["families"][fam] = {"tools": spec, "mean": float(s.mean()), "std": float(s.std())}
             fam_scores[fam] = (s - s.mean()) / s.std()
+        # Etape 4b : poids des FAMILLES entre elles
         F = pd.DataFrame(fam_scores)
         fw, fr = consensus_weights(F)
         ax["family_weights"] = {f: float(fw[f]) for f in F}
         ax["family_r"] = {f: float(fr[f]) for f in F}
         score = combine(F, fw)
+        # Etape 5 : k par Bayes empirique
         ax["k"] = eb_shrink_k(ref, cfg["anchor"], cfg["std"])
         score = shrink(score - score.mean(), ref, ax["k"])
-        # Statistiques de reference par source (pour la calibration)
+        # Etape 6 (preparation) : moyenne / ecart-type du score et de l'ancre
+        # NRC, par chambre, pour la calibration.
         ax["calib"] = {}
         groups = list(ref.groupby("source")) + [("__all__", ref)]
         for src, g in groups:
@@ -205,6 +281,7 @@ def fit(ref):
 # ---------------------------------------------------------------------------
 
 def raw_score(df, ax):
+    """Applique les etapes 2 a 5 avec les parametres appris."""
     fam_scores = {}
     for fam, f in ax["families"].items():
         Z = prepare(df, f["tools"])
@@ -215,12 +292,22 @@ def raw_score(df, ax):
     return shrink(s, df, ax["k"])
 
 
+# --- ETAPE 6 : calibration --------------------------------------------------
+# POURQUOI : la metrique (CCC) penalise une mauvaise moyenne ou une mauvaise
+# dispersion, pas seulement un mauvais classement. Il faut donc choisir sur
+# quelle echelle rendre le score.
+# CHOIX PAR DEFAUT : l'echelle du lexique NRC (notes humaines, 0 a 1), chambre
+# par chambre : le score de chaque discours est place dans la distribution
+# de nrc_V_mean (ou nrc_A_mean) de sa chambre. C'est le seul choix possible
+# sans etiquette, mais l'echelle NRC est tres resserree (ecart-type ~0.06),
+# ce qui coute en CCC si les vraies notes sont plus dispersees.
+# OPTION --target : imposer une moyenne / un ecart-type choisis a priori.
 def calibrate(score, df, ax, manual=None):
     out = pd.Series(np.nan, index=df.index)
     src = df["source"] if "source" in df.columns else pd.Series("__all__", index=df.index)
     for s in src.unique():
         m = (src == s).to_numpy()
-        c = ax["calib"].get(s, ax["calib"]["__all__"])
+        c = ax["calib"].get(s, ax["calib"]["__all__"])   # chambre inconnue -> stats globales
         z = (score[m] - c["score_mean"]) / c["score_std"]
         mean, std = (manual if manual else (c["anchor_mean"], c["anchor_std"]))
         out[m] = mean + std * z
@@ -237,6 +324,7 @@ def predict(df, params, manual=None):
 
 
 def ccc(y, p):
+    """Concordance Correlation Coefficient (metrique du hackathon)."""
     y, p = np.asarray(y, float), np.asarray(p, float)
     return 2 * np.cov(y, p, bias=True)[0, 1] / (y.var() + p.var() + (y.mean() - p.mean()) ** 2)
 
@@ -296,6 +384,7 @@ def main():
     out.to_csv(a.out, index=False)
     print(f"Predictions ecrites dans {a.out} ({len(out)} lignes)")
 
+    # Diagnostic uniquement : rien n'est ajuste ici.
     if a.verif:
         v = read_table(a.verif)
         vp = predict(v, params, manual)
