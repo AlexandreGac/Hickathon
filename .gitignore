@@ -1,0 +1,6 @@
+# Ignorer le dossier de l'environnement virtuel
+.venv/
+# Ignorer les éventuels fichiers portant l'extension .venv
+*.venv
+# Ignorer le dossier data et tout son contenu
+data/
