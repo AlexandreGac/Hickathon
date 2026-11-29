@@ -7,7 +7,7 @@ import pandas as pd
 # CONFIGURATION
 # ==============================================================================
 INPUT_CSV = "ml/resultats_multilingue/predictions_x_test_pour_parseur.csv"
-OUTPUT_CSV = "ml/resultats_multilingue/submission_parseur.csv"
+OUTPUT_CSV = "ml/resultats_multilingue/submission_parseur_2.csv"
 
 # Échelle attendue par le parseur : "0_1" (défaut), "-1_1", "1_5", ou "1_9"
 TARGET_SCALE = "0_1"
