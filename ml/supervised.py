@@ -6,6 +6,7 @@ import json
 import joblib
 from dataclasses import dataclass, asdict, field
 from typing import Optional, Tuple, List, Dict, Union
+import argparse
 
 import numpy as np
 import pandas as pd
@@ -942,16 +943,38 @@ def predict_pipeline(x_test: Union[str, pd.DataFrame], model_path: str, output_c
 # 7. EXÉCUTION
 # ==============================================================================
 if __name__ == "__main__":
-    cfg = PipelineConfig(
-        train_csv_path="data/x_train_final.csv",
-        test_csv_path="data/x_test_final.csv",
-        output_dir="ml/resultats_multilingue",
-        test_output_csv="ml/resultats_multilingue/predictions_x_test_pour_parseur.csv",
+    parser = argparse.ArgumentParser(description="Pipeline multilingue VA (fit / predict)")
+    parser.add_argument(
+        "--mode",
+        choices=["auto", "fit", "predict", "all"],
+        default="auto",
+        help="auto: entraîne si absent puis prédit | fit: entraîne seul | predict: inférence seule | all: ré-entraîne et prédit",
     )
+    parser.add_argument("--train-csv", default="data/x_train_final.csv")
+    parser.add_argument("--test-csv", default="data/x_test_final.csv")
+    parser.add_argument("--output-dir", default="ml/resultats_multilingue")
+    parser.add_argument("--test-output-csv", default="ml/resultats_multilingue/predictions_x_test_pour_parseur.csv")
+    parser.add_argument("--model-path", default=None, help="Chemin du modèle .joblib existant pour --mode predict")
+    args = parser.parse_args()
 
-    saved_model = fit_pipeline(cfg)
-    predict_pipeline(
-        x_test=cfg.test_csv_path,
-        model_path=saved_model,
-        output_csv=cfg.test_output_csv,
+    cfg = PipelineConfig(
+        train_csv_path=args.train_csv,
+        test_csv_path=args.test_csv,
+        output_dir=args.output_dir,
+        test_output_csv=args.test_output_csv,
     )
+    model_path = args.model_path or os.path.join(cfg.output_dir, cfg.model_filename)
+
+    if args.mode in ("fit", "all") or (args.mode == "auto" and not os.path.exists(model_path)):
+        model_path = fit_pipeline(cfg)
+    else:
+        print(f"[Info] Chargement du modèle sauvegardé (sans ré-entraînement) : {model_path}")
+
+    if args.mode in ("predict", "all", "auto"):
+        if not os.path.exists(model_path):
+            raise FileNotFoundError(f"Modèle introuvable : {model_path}. Lancez d'abord avec --mode fit.")
+        predict_pipeline(
+            x_test=cfg.test_csv_path,
+            model_path=model_path,
+            output_csv=cfg.test_output_csv,
+        )
